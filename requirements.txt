@@ -9,9 +9,14 @@ transformers>=4.46
 onnxruntime>=1.18
 numpy>=1.26
 
+# CV/JD matching (hybrid TF-IDF cosine + overlap score)
+scikit-learn>=1.5
+
+# HTTP client — Gemini REST calls (POST /interview-prep) and the test client
+httpx>=0.27
+
 # Config
 python-dotenv>=1.0
 
 # Tests
 pytest>=8.0
-httpx>=0.27

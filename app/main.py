@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .config import settings
 from .dependencies import get_extractor
-from .routers import skills
+from .routers import interview, match, skills
 from .schemas import HealthResponse
 
 logging.basicConfig(level=logging.INFO)
@@ -52,6 +52,8 @@ app.add_middleware(
 )
 
 app.include_router(skills.router)
+app.include_router(match.router)
+app.include_router(interview.router)
 
 
 @app.get("/health", response_model=HealthResponse, tags=["ops"])
@@ -71,4 +73,5 @@ def health() -> HealthResponse:
         backend=backend,
         model_dir=str(settings.model_dir),
         version=settings.version,
+        gemini_configured=bool(settings.google_api_key),
     )

@@ -34,6 +34,12 @@ class Settings:
     allow_model_download: bool = True
     max_text_length: int = 8000
 
+    # Gemini (POST /interview-prep). Empty key = endpoint returns 503.
+    google_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash"
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    gemini_timeout: float = 60.0
+
     @classmethod
     def from_env(cls) -> "Settings":
         model_dir = os.getenv("JOBMATCH_MODEL_DIR")
@@ -42,6 +48,12 @@ class Settings:
             model_backend=os.getenv("JOBMATCH_MODEL_BACKEND", cls.model_backend).lower(),
             allow_model_download=_env_bool("JOBMATCH_ALLOW_DOWNLOAD", cls.allow_model_download),
             max_text_length=int(os.getenv("JOBMATCH_MAX_TEXT_LENGTH", cls.max_text_length)),
+            google_api_key=os.getenv("GOOGLE_API_KEY", cls.google_api_key).strip(),
+            gemini_model=os.getenv("JOBMATCH_GEMINI_MODEL", cls.gemini_model),
+            gemini_base_url=os.getenv(
+                "JOBMATCH_GEMINI_BASE_URL", cls.gemini_base_url
+            ).rstrip("/"),
+            gemini_timeout=float(os.getenv("JOBMATCH_GEMINI_TIMEOUT", cls.gemini_timeout)),
         )
 
 

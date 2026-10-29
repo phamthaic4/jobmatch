@@ -1,12 +1,19 @@
-"""API tests — the end-to-end ones need the checkpoint in models/phobert-ner.
+"""API tests.
 
-    python -m pytest            # everything (downloads the weights on first run)
-    python -m pytest -m "not slow"   # only the tests that need no weights
+The `/match` and `/interview-prep` tests need no checkpoint and no network:
+the scorer is pure Python and Gemini is mocked at the httpx transport. The
+`slow` ones exercise the real PhoBERT model in `models/phobert-ner`.
+
+    python -m pytest                  # everything (needs the checkpoint)
+    python -m pytest -m "not slow"    # skip the model tests
 """
 
+import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -14,7 +21,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from app.config import settings  # noqa: E402
 from app.main import app  # noqa: E402
+from app.services import gemini as gemini_service  # noqa: E402
 
 MODEL_DIR = ROOT / "models" / "phobert-ner"
 
@@ -23,10 +32,67 @@ JD_TEXT = (
     "PostgreSQL, Docker và Kubernetes. Có kinh nghiệm với CI/CD, Redis, Elasticsearch."
 )
 
+CV_SKILLS = ["python", "fastapi", "postgresql"]
+JD_SKILLS = ["python", "fastapi", "postgresql", "docker", "kubernetes"]
+
+GEMINI_QUESTIONS = [
+    {
+        "skill": "docker",
+        "question": "Vì sao COPY source trước khi pip install làm hỏng cache build?",
+        "difficulty": "intermediate",
+        "why": "Kiểm tra hiểu biết về layer caching.",
+    },
+    {
+        "skill": "kubernetes",
+        "question": "Pod và Deployment khác nhau ở điểm nào?",
+        "difficulty": "basic",
+        "why": "Kiểm tra khái niệm nền tảng.",
+    },
+    {
+        "skill": "docker",
+        "question": "Bạn giới hạn CPU/RAM cho container thế nào?",
+        "difficulty": "advanced",
+        "why": "Kiểm tra kinh nghiệm vận hành thật.",
+    },
+    {
+        "skill": "kubernetes",
+        "question": "Khi nào dùng ConfigMap thay vì Secret?",
+        "difficulty": "intermediate",
+        "why": "Kiểm tra ý thức bảo mật cấu hình.",
+    },
+    {
+        "skill": "docker",
+        "question": "Multi-stage build giải quyết vấn đề gì?",
+        "difficulty": "intermediate",
+        "why": "Kiểm tra kỹ năng tối ưu image.",
+    },
+]
+
 
 @pytest.fixture(scope="module")
 def client():
     return TestClient(app)
+
+
+def _gemini_ok(questions=GEMINI_QUESTIONS) -> dict:
+    text = json.dumps({"questions": questions}, ensure_ascii=False)
+    return {
+        "candidates": [
+            {"content": {"parts": [{"text": text}]}, "finishReason": "STOP"}
+        ]
+    }
+
+
+def _mock_gemini(monkeypatch, handler, api_key: str = "test-key"):
+    monkeypatch.setattr(gemini_service, "_TRANSPORT", httpx.MockTransport(handler))
+    monkeypatch.setattr(
+        gemini_service, "settings", replace(settings, google_api_key=api_key)
+    )
+
+
+# --------------------------------------------------------------------------- #
+# /health and /extract-skills
+# --------------------------------------------------------------------------- #
 
 
 def test_health_reports_model_state(client):
@@ -35,12 +101,15 @@ def test_health_reports_model_state(client):
     body = response.json()
     assert body["status"] in {"ok", "degraded"}
     assert "backend" in body
+    assert isinstance(body["gemini_configured"], bool)
 
 
 def test_openapi_schema_is_served(client):
     response = client.get("/openapi.json")
     assert response.status_code == 200
-    assert "/extract-skills" in response.json()["paths"]
+    paths = response.json()["paths"]
+    for path in ("/extract-skills", "/match", "/interview-prep"):
+        assert path in paths
 
 
 def test_empty_text_is_rejected(client):
@@ -78,3 +147,190 @@ def test_normalize_flag_controls_casing(client):
     )
     assert "K8S" in raw.json()["skills"]
     assert "kubernetes" in normalized.json()["skills"]
+
+
+# --------------------------------------------------------------------------- #
+# /match — no model, no network
+# --------------------------------------------------------------------------- #
+
+
+def test_match_returns_gap_and_hybrid_score(client):
+    response = client.post("/match", json={"cv_skills": CV_SKILLS, "jd_skills": JD_SKILLS})
+    assert response.status_code == 200
+
+    body = response.json()
+    assert body["matched"] == CV_SKILLS
+    assert body["missing"] == ["docker", "kubernetes"]
+    assert body["extra"] == []
+    assert body["matched_count"] == 3
+    assert body["missing_count"] == 2
+    assert body["extra_count"] == 0
+
+    breakdown = body["score_breakdown"]
+    assert breakdown["overlap_ratio"] == pytest.approx(0.6)
+    assert breakdown["tfidf_weight"] == 0.6
+    assert breakdown["overlap_weight"] == 0.4
+    assert "0.6 * tfidf_cosine + 0.4 * overlap_ratio" in breakdown["formula"]
+
+    recomputed = 0.6 * breakdown["tfidf_cosine"] + 0.4 * breakdown["overlap_ratio"]
+    assert body["score"] == pytest.approx(round(recomputed, 4))
+
+
+def test_match_normalises_synonyms_so_k8s_satisfies_kubernetes(client):
+    response = client.post(
+        "/match",
+        json={"cv_skills": ["K8S", "ReactJS"], "jd_skills": ["kubernetes", "react"]},
+    )
+    body = response.json()
+    assert body["missing"] == []
+    assert body["score"] == 1.0
+
+
+def test_match_rejects_an_empty_job_description(client):
+    response = client.post("/match", json={"cv_skills": ["python"], "jd_skills": []})
+    assert response.status_code == 422
+
+
+def test_match_rejects_a_blank_skill_only_job_description(client):
+    response = client.post("/match", json={"cv_skills": ["python"], "jd_skills": ["  ", ""]})
+    assert response.status_code == 422
+
+
+def test_match_works_with_no_cv_skills(client):
+    response = client.post("/match", json={"cv_skills": [], "jd_skills": JD_SKILLS})
+    body = response.json()
+    assert body["missing"] == JD_SKILLS
+    assert body["score"] == 0.0
+
+
+# --------------------------------------------------------------------------- #
+# /interview-prep — Gemini mocked at the transport
+# --------------------------------------------------------------------------- #
+
+
+def test_interview_prep_returns_questions_for_the_gap(client, monkeypatch):
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        captured["url"] = str(request.url)
+        captured["api_key"] = request.headers.get("x-goog-api-key")
+        return httpx.Response(200, json=_gemini_ok())
+
+    _mock_gemini(monkeypatch, handler)
+
+    response = client.post(
+        "/interview-prep", json={"cv_skills": CV_SKILLS, "jd_skills": JD_SKILLS}
+    )
+    assert response.status_code == 200
+
+    body = response.json()
+    assert body["missing_skills"] == ["docker", "kubernetes"]
+    assert body["focus_skills"] == ["docker", "kubernetes"]
+    assert len(body["questions"]) == 5
+    assert body["questions"][0] == GEMINI_QUESTIONS[0]
+    assert body["model"] == settings.gemini_model
+    assert body["latency_ms"] >= 0
+
+    # the request itself: key in the header, not the URL
+    assert captured["api_key"] == "test-key"
+    assert "key=" not in captured["url"]
+    assert ":generateContent" in captured["url"]
+
+    # the two settings that keep the call fast and parseable
+    config = captured["body"]["generationConfig"]
+    assert config["thinkingConfig"] == {"thinkingBudget": 0}
+    assert config["responseMimeType"] == "application/json"
+    assert "responseSchema" in config
+
+    prompt = captured["body"]["contents"][0]["parts"][0]["text"]
+    assert "docker, kubernetes" in prompt
+
+
+def test_interview_prep_falls_back_to_jd_when_nothing_is_missing(client, monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_gemini_ok())
+
+    _mock_gemini(monkeypatch, handler)
+
+    response = client.post(
+        "/interview-prep", json={"cv_skills": JD_SKILLS, "jd_skills": JD_SKILLS}
+    )
+    body = response.json()
+    assert response.status_code == 200
+    assert body["missing_skills"] == []
+    assert body["focus_skills"] == JD_SKILLS
+
+
+def test_interview_prep_without_api_key_returns_503(client, monkeypatch):
+    _mock_gemini(monkeypatch, lambda request: httpx.Response(200, json=_gemini_ok()), api_key="")
+
+    response = client.post(
+        "/interview-prep", json={"cv_skills": CV_SKILLS, "jd_skills": JD_SKILLS}
+    )
+    assert response.status_code == 503
+    assert "GOOGLE_API_KEY" in response.json()["detail"]
+
+
+def test_interview_prep_retries_a_temporary_failure(client, monkeypatch):
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return httpx.Response(
+                503, json={"error": {"message": "This model is experiencing high demand"}}
+            )
+        return httpx.Response(200, json=_gemini_ok())
+
+    _mock_gemini(monkeypatch, handler)
+    monkeypatch.setattr(gemini_service, "BACKOFF_SECONDS", 0)
+
+    response = client.post(
+        "/interview-prep", json={"cv_skills": CV_SKILLS, "jd_skills": JD_SKILLS}
+    )
+    assert response.status_code == 200
+    assert calls["count"] == 2
+
+
+def test_interview_prep_reports_a_permanent_gemini_error_as_502(client, monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {"message": "API key not valid"}})
+
+    _mock_gemini(monkeypatch, handler)
+
+    response = client.post(
+        "/interview-prep", json={"cv_skills": CV_SKILLS, "jd_skills": JD_SKILLS}
+    )
+    assert response.status_code == 502
+    assert "API key not valid" in response.json()["detail"]
+
+
+def test_interview_prep_rejects_malformed_gemini_json(client, monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = {
+            "candidates": [
+                {"content": {"parts": [{"text": "not json at all"}]}, "finishReason": "STOP"}
+            ]
+        }
+        return httpx.Response(200, json=payload)
+
+    _mock_gemini(monkeypatch, handler)
+
+    response = client.post(
+        "/interview-prep", json={"cv_skills": CV_SKILLS, "jd_skills": JD_SKILLS}
+    )
+    assert response.status_code == 502
+
+
+def test_interview_prep_rejects_an_empty_job_description(client):
+    response = client.post("/interview-prep", json={"cv_skills": ["python"], "jd_skills": []})
+    assert response.status_code == 422
+
+
+def test_interview_prep_caps_the_question_count(client):
+    response = client.post(
+        "/interview-prep",
+        json={"cv_skills": CV_SKILLS, "jd_skills": JD_SKILLS, "num_questions": 50},
+    )
+    assert response.status_code == 422
