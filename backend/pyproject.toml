@@ -1,9 +1,9 @@
 [project]
-name = "jobmatch"
+name = "jobmatch-backend"
 version = "0.1.0"
 description = "CV-JD skill gap analyzer: custom PhoBERT NER + FastAPI + Gemini interview prep"
 requires-python = ">=3.10"
-license = { file = "LICENSE" }
+license = { file = "../LICENSE" }
 
 [tool.ruff]
 line-length = 100
@@ -22,5 +22,6 @@ ignore = [
 testpaths = ["tests"]
 markers = [
     "slow: needs the model checkpoint in models/phobert-ner",
+    "ocr: opt-in real Tesseract tests (JOBMATCH_TEST_OCR=1; vie/eng data required)",
 ]
 filterwarnings = ["ignore::DeprecationWarning"]

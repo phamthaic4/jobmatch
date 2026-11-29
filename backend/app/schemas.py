@@ -30,6 +30,9 @@ class SkillSpan(BaseModel):
 
 
 class ExtractSkillsResponse(BaseModel):
+    text: str = Field(..., description="Source text; spans use Python Unicode code-point offsets.")
+    page_count: int | None = None
+    warnings: list[str] = Field(default_factory=list)
     skills: list[str]
     spans: list[SkillSpan]
     count: int
@@ -144,3 +147,4 @@ class HealthResponse(BaseModel):
     model_dir: str
     version: str
     gemini_configured: bool
+    ocr_enabled: bool = Field(..., description="OCR opt-in flag, not proof the engine/languages are installed.")

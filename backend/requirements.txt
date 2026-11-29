@@ -2,6 +2,11 @@
 fastapi>=0.115
 uvicorn[standard]>=0.30
 pydantic>=2.7
+python-multipart>=0.0.22
+pypdf>=6.21.1,<7
+PyMuPDF>=1.24
+pytesseract>=0.3.13
+Pillow>=10.0
 
 # Model inference (PhoBERT skill NER)
 torch>=2.5

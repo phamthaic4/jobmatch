@@ -177,6 +177,8 @@ def generate_interview_questions(
             continue
 
         questions = _parse_questions(body)
+        if len(questions) != num_questions:
+            raise GeminiError(f"Gemini returned {len(questions)} questions; expected {num_questions}")
         return InterviewQuestions(
             questions=questions,
             model=settings.gemini_model,
@@ -203,11 +205,21 @@ def _build_payload(prompt: str) -> dict:
     }
 
 
+def _client() -> httpx.Client:
+    """Retry without environment parsing when httpx rejects bracketed NO_PROXY IPv6."""
+    try:
+        return httpx.Client(timeout=settings.gemini_timeout, transport=_TRANSPORT)
+    except httpx.InvalidURL:
+        return httpx.Client(
+            timeout=settings.gemini_timeout, transport=_TRANSPORT, trust_env=False
+        )
+
+
 def _post(payload: dict, api_key: str) -> dict:
     url = f"{settings.gemini_base_url}/models/{settings.gemini_model}:generateContent"
 
     try:
-        with httpx.Client(timeout=settings.gemini_timeout, transport=_TRANSPORT) as client:
+        with _client() as client:
             response = client.post(
                 url,
                 json=payload,
@@ -238,18 +250,23 @@ def _error_detail(response: httpx.Response) -> str:
 
 
 def _parse_questions(body: dict) -> list[GeneratedQuestion]:
-    candidates = body.get("candidates") or []
-    if not candidates:
-        blocked = (body.get("promptFeedback") or {}).get("blockReason")
-        if blocked:
-            raise GeminiError(f"prompt blocked by Gemini: {blocked}")
-        raise GeminiError("Gemini returned no candidates")
-
-    parts = (candidates[0].get("content") or {}).get("parts") or []
-    text = "".join(part.get("text", "") for part in parts).strip()
+    if not isinstance(body, dict):
+        raise GeminiError("Gemini returned an invalid response object")
+    candidates = body.get("candidates")
+    if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+        raise GeminiError("Gemini returned no usable candidates")
+    candidate = candidates[0]
+    if candidate.get("finishReason") not in (None, "STOP"):
+        raise GeminiError("Gemini did not finish generating questions")
+    content = candidate.get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    if not isinstance(parts, list) or not all(
+        isinstance(part, dict) and isinstance(part.get("text"), str) for part in parts
+    ):
+        raise GeminiError("Gemini returned invalid question content")
+    text = "".join(part["text"] for part in parts).strip()
     if not text:
-        finish_reason = candidates[0].get("finishReason", "unknown")
-        raise GeminiError(f"Gemini returned no text (finishReason={finish_reason})")
+        raise GeminiError("Gemini returned no question text")
 
     try:
         parsed = json.loads(text)
@@ -262,26 +279,21 @@ def _parse_questions(body: dict) -> list[GeneratedQuestion]:
 
     questions: list[GeneratedQuestion] = []
     for item in raw_questions:
-        if not isinstance(item, dict):
-            continue
-        question = str(item.get("question") or "").strip()
-        if not question:
-            continue
+        if not isinstance(item, dict) or not all(
+            isinstance(item.get(key), str) and item[key].strip()
+            for key in ("skill", "question", "difficulty", "why")
+        ):
+            raise GeminiError("Gemini returned an incomplete question")
+        difficulty = _DIFFICULTY_ALIASES.get(item["difficulty"].strip().lower())
+        if difficulty is None:
+            raise GeminiError("Gemini returned an invalid difficulty")
         questions.append(
             GeneratedQuestion(
-                skill=str(item.get("skill") or "").strip(),
-                question=question,
-                difficulty=_coerce_difficulty(item.get("difficulty")),
-                why=str(item.get("why") or "").strip(),
+                skill=item["skill"].strip(),
+                question=item["question"].strip(),
+                difficulty=difficulty,
+                why=item["why"].strip(),
             )
         )
 
-    if not questions:
-        raise GeminiError("Gemini returned questions without any question text")
     return questions
-
-
-def _coerce_difficulty(value: object) -> str:
-    """Gemini sometimes returns "medium"; map it onto our three levels."""
-    raw = str(value or "").strip().lower()
-    return _DIFFICULTY_ALIASES.get(raw, "intermediate")

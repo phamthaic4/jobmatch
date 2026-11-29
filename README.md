@@ -1,13 +1,14 @@
 # JobMatch
 
-CV–JD skill gap analyzer. Paste a CV and a job description, the API extracts the IT skills from both with a **custom fine-tuned PhoBERT NER model**, compares them, and turns the gaps into interview questions with Gemini.
+CV–JD skill gap analyzer. Paste a CV or upload a PDF, review the extracted text, and add a job description. Optional OCR also reads JPG/PNG and scanned PDF pages. The API extracts IT skills with a **custom fine-tuned PhoBERT NER model**, compares them, and turns the gaps into interview questions with Gemini.
 
-> **Status:** Week 7 checkpoint — `POST /extract-skills`, `POST /match` and `POST /interview-prep` working; ONNX inference at **12.2 ms** per sentence on CPU.
+> **Status (2026-11-29):** **170 backend tests passed on Windows and offline Linux Docker**, including real Tesseract and OCR → NER checks. **39 mocked Chromium regressions passed on dev and production Docker**, plus **one opt-in real-browser test with a user-provided scanned CV** against the running API (40 passed in that production run). Both local Compose services were rebuilt/recreated and are healthy; OCR is enabled in the current local API container. Public deployment remains pending. Gemini live checks are from 2026-11-08, not rerun today. ONNX **12.2 ms** is a short-sentence benchmark, not PDF/OCR latency.
 
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141-009688.svg)](https://fastapi.tiangolo.com/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.x-orange.svg)](https://pytorch.org/)
 [![ONNX](https://img.shields.io/badge/ONNX--Runtime-purple.svg)](https://onnxruntime.ai/)
+[![Next.js](https://img.shields.io/badge/Next.js-15-black.svg)](https://nextjs.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![CI](https://github.com/phamthaic4/jobmatch/actions/workflows/ci.yml/badge.svg)](https://github.com/phamthaic4/jobmatch/actions/workflows/ci.yml)
 
@@ -19,13 +20,13 @@ The skill extractor is the PhoBERT model trained in
 (`seqeval`), with a full error analysis. This repo serves it over HTTP.
 
 ```
-CV / JD text
+CV PDF/image / CV or JD text  (frontend/ Analyzer, or curl)
      │
      ▼
 POST /extract-skills ──► PhoBERT NER (ONNX, 12.2 ms/sentence)
      │
      ▼
-{ skills, spans }
+{ text, skills, spans, page_count, warnings }
      │
      ├──► POST /match ──────────► { matched, missing, extra, score }
      │
@@ -39,14 +40,24 @@ git clone https://github.com/phamthaic4/jobmatch.git
 cd jobmatch
 
 python -m venv .venv && source .venv/Scripts/activate   # Windows
-pip install -r requirements.txt
+pip install -r backend/requirements.txt
 
 cp .env.example .env        # Windows: copy .env.example .env — then set GOOGLE_API_KEY for /interview-prep
 
+cd backend
 uvicorn app.main:app --reload
 ```
 
-The checkpoint (~513 MB) is downloaded automatically from the Proj 1 release on first start and verified by SHA-256. Then open <http://127.0.0.1:8000/docs> for the Swagger UI.
+Then the frontend, in a second terminal:
+
+```bash
+cd frontend
+npm ci
+cp .env.local.example .env.local   # NEXT_PUBLIC_API_URL=http://127.0.0.1:8000
+npm run dev                        # http://127.0.0.1:3000
+```
+
+The checkpoint (~513 MB) is downloaded automatically from the Proj 1 release on first start and verified by SHA-256. OCR is disabled by default; see [Optional OCR](#optional-ocr) to enable image/scanned-PDF support. Then open <http://127.0.0.1:8000/docs> for the Swagger UI.
 
 ```bash
 curl -X POST http://127.0.0.1:8000/extract-skills \
@@ -56,6 +67,9 @@ curl -X POST http://127.0.0.1:8000/extract-skills \
 
 ```json
 {
+  "text": "Ứng tuyển Backend Developer. Yêu cầu 3 năm kinh nghiệm với Python, FastAPI, PostgreSQL, Docker và Kubernetes.",
+  "page_count": null,
+  "warnings": [],
   "skills": ["python", "fastapi", "postgresql", "docker", "kubernetes"],
   "spans": [{"skill": "python", "start": 59, "end": 65}, "..."],
   "count": 5,
@@ -64,6 +78,37 @@ curl -X POST http://127.0.0.1:8000/extract-skills \
   "backend": "onnx"
 }
 ```
+
+## Docker (local)
+
+Install Docker with a Linux engine and Compose. Before the first build, download the
+model using the Python environment above (or reuse an existing local checkpoint):
+
+```bash
+cd backend
+python -c "from app.config import settings; from app.services.ner_model import ensure_model; ensure_model(settings.model_dir, 'onnx', settings.model_release_base)"
+cd ..
+docker compose --env-file .env -f infra/docker-compose.yml up --build -d --wait
+docker compose --env-file .env -f infra/docker-compose.yml ps
+```
+
+Open <http://127.0.0.1:3000> and <http://127.0.0.1:8000/docs>.
+The build expects the six ONNX/tokenizer files under `models/phobert-ner/`, verifies
+the ONNX checksum, and bakes them into the API image. Runtime model downloads are
+disabled; both containers run as non-root users. Readiness checks the loaded model,
+not just HTTP 200. The first build is large and needs network access for packages.
+The API dependency stage uses a BuildKit pip cache and 120-second read timeout with
+retries for large CPU PyTorch downloads; this cache stays outside the runtime image.
+
+The explicit `--env-file .env` reads runtime settings from the root `.env` even though
+the Compose file lives in `infra/`; no key is baked into
+either image. Without it, extraction/matching still work and interview returns 503.
+Only loopback ports are exposed. `NEXT_PUBLIC_API_URL` is a **build-time browser URL**:
+use `http://127.0.0.1:8000` locally, not `http://api:8000`. A different URL requires
+rebuilding the web image. Stop these services with `docker compose -f infra/docker-compose.yml stop`.
+
+This is local packaging, not public deployment. Production still needs domain-specific
+CORS, HTTPS, resource sizing and hosted smoke tests.
 
 ## Endpoints
 
@@ -75,7 +120,42 @@ curl -X POST http://127.0.0.1:8000/extract-skills \
 | `POST` | `/interview-prep` | Turn the skill gap into interview questions (Gemini; needs `GOOGLE_API_KEY`) |
 | `GET` | `/docs` | Swagger UI |
 
-`POST /extract-skills` takes `{"text": str, "normalize": bool}` and returns the skill list, the character spans of every skill in the source text, and the inference latency.
+`POST /extract-skills` accepts either JSON `{"text": str, "normalize": bool}` or multipart `file` (PDF/JPG/JPEG/PNG) with optional `normalize`. It returns `text`, unique `skills`, every detected occurrence in `spans`, `page_count` (null for JSON, 1 for an image), `warnings`, and NER inference latency (not OCR/parsing time). Offsets are Unicode **code points** into the returned text, not JavaScript UTF-16 indexes. JSON text retains its original whitespace.
+
+### Document upload
+
+```bash
+curl -X POST http://127.0.0.1:8000/extract-skills \
+  -F "file=@cv.pdf;type=application/pdf" \
+  -F "normalize=true"
+```
+
+- One `.pdf`, maximum **5 MiB / 20 pages / 8,000 extracted code points**; over-limit documents are rejected, not silently truncated. JSON also has an 8,000-code-point limit.
+- Unsupported formats and mismatched image extension/MIME/signature return **415**; size/page/text/decoded-page-stream limits return **413**. Damaged, encrypted (including empty-password), empty and unreadable documents return **422**, with an actionable message. Images and scanned pages need explicitly enabled OCR; unavailable OCR never pretends it read the document.
+- Pages with no readable text produce a warning if other pages are readable. This is not a guarantee of complete extraction: multi-column ordering, image-only sections within readable pages and unusual fonts need manual review.
+- PDF parsing and image decoding/OCR run in a subprocess with a **15-second document deadline**, a 2 MiB decoded-PDF-page-stream limit and, on **Linux only**, a **512 MiB per-process address-space cap** (inherited by Tesseract). On timeout, the worker process tree is terminated. Decoding happens before the PDF stream-size check; Windows/macOS do not have the memory cap. Use Linux Docker for untrusted uploads; these bounds are not a complete sandbox or aggregate concurrency/rate limit.
+- The API does not persist the original PDF; multipart temporary files are closed after processing. Successful analysis stores source text/spans in browser localStorage until **Xoá**.
+- Long documents use overlapping PhoBERT windows with global source offsets instead of dropping everything after the first model window. Full-document latency is higher than the short-sentence benchmark.
+
+### Optional OCR
+
+Set `JOBMATCH_ENABLE_OCR=1` in the root `.env` and recreate the API with Compose (or restart a locally run Python API). Default **0** preserves text-only PDF parsing without Tesseract. OCR never sends the CV to Gemini or an external OCR service. `/health.ocr_enabled` and the header show the flag, not a verified engine/language check; the header identifies older APIs without this field. Model readiness alone does not prove OCR works.
+
+- **Docker:** includes Tesseract and `vie`/`eng` language data; enable the flag, then run `docker compose --env-file .env -f infra/docker-compose.yml up --build -d --wait`. `build` alone does not update an already running container. To opt in for one local recreation without changing `.env`, set `$env:JOBMATCH_ENABLE_OCR = "1"` in PowerShell before the Compose command; it persists in that container but a later recreation must use the flag again.
+- **Windows:** install with `winget install UB-Mannheim.TesseractOCR`, and install **both Vietnamese and English** language data. The standard `C:/Program Files/Tesseract-OCR/tesseract.exe` location is auto-detected; otherwise use `JOBMATCH_TESSERACT_CMD`. Check with `tesseract --list-langs` (or the executable's full path). If `vie` is missing, obtain `vie.traineddata` from the official [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast) repository; `TESSDATA_PREFIX` can point to a user-owned directory containing **both** `vie.traineddata` and `eng.traineddata`. Do not assume the Windows installer includes Vietnamese.
+- **Linux:** install `tesseract-ocr tesseract-ocr-vie tesseract-ocr-eng`; Python dependencies are in `backend/requirements.txt`.
+
+Single-frame JPG/JPEG/PNG must be at most **5 MiB / 16 million pixels**, and the recognized text at most **8000 code points**. Animated PNG is rejected rather than silently reading only its first frame. EXIF orientation is applied and transparent pixels are composited on white. PDF pages without text are rendered at 200 DPI, with the same pixel limit checked before rendering. Each Tesseract call has an **8-second timeout**, still subject to the 15-second whole-document deadline: a 20-page scanned CV can be rejected for time even if under the page limit. BLAS/OpenMP thread limits apply only inside the parser/OCR worker to keep imports within its memory cap; NER inference settings are unchanged.
+
+OCR warnings survive with the analyzed session; review/correct the text before matching. Mixed-content pages that already have readable text are **not** OCR'd for image-only sections. Multi-column ordering, unusual fonts, blur, handwriting and rotation not described by EXIF can still lose or alter content. Functional synthetic fixtures are not an OCR-accuracy benchmark on real CVs.
+
+Real OCR tests are opt-in locally (requires the engine and both languages):
+
+```powershell
+cd backend
+$env:JOBMATCH_TEST_OCR = "1"
+python -m pytest -m ocr -q
+```
 
 ### Match CV against JD
 
@@ -121,7 +201,41 @@ curl -X POST http://127.0.0.1:8000/interview-prep \
        "num_questions": 5}'
 ```
 
-Every question comes back as `{skill, question, difficulty, why}` — `why` states what the question is meant to reveal. The model is constrained to JSON through `responseSchema`, so there is no prose to strip on the client, and thinking is disabled (`thinkingBudget = 0`) because question writing needs no reasoning budget.
+Every question comes back as `{skill, question, difficulty, why}` — `why` states what the question is meant to reveal. The request uses `responseSchema` and disables thinking (`thinkingBudget = 0`). The server still validates the response envelope, completion status, nonblank fields, difficulty and requested count; incomplete or malformed upstream output returns **502**, not a partial success. Gemini writes questions from skill lists; it does not judge a candidate or calculate the match score.
+
+## Web app (`frontend/`)
+
+Next.js 15 (App Router) + TypeScript + Tailwind v4. Two routes, one shared session in `localStorage` — the interview page reuses exactly the skill list `/match` just scored, including anything you edited by hand.
+
+| Route | What it does |
+|---|---|
+| `/` | Paste CV or drop/select PDF/JPG/PNG → review/edit text → analyze with JD. Source highlights, OCR warnings, request progress, editable skill chips, explainable score and gap panel. |
+| `/interview` | `/interview-prep` with 1–10 questions, focused on the gap the server reported. |
+| *(not implemented)* | `So sánh JD` is a disabled sidebar placeholder, not an available comparison feature. |
+
+Document upload only prepares a preview: it does **not** compute a score. Review/edit the text, then click **Phân tích gap**. Unedited extraction is reused; editing the CV invalidates its cached spans. Editing the JD during upload does not cancel the CV preview. Highlights mark source mentions, not proven proficiency; manually added skills never acquire invented highlights. Progress labels follow actual requests, without simulated percentages.
+
+**The chips are the fix for NER recall.** A skill written inside a project bullet sometimes survives tokenisation and sometimes does not, so a missing chip can be a false "missing". The CV chips are removable and you can type additions; every edit re-calls `/match`, so the browser never recomputes a gap itself. Hand-typed `K8s` or `SQL` normalises server-side, exactly like model output. Measured on the sample CV: `sql` missing → score `0.7952`; add the chip → `0.9002`, gap empty.
+
+**The score is explained, not just displayed.** `Độ khớp` renders `score_breakdown` verbatim: the two bars are `overlap_ratio` and `tfidf_cosine`, and each matched skill shows its share of the `0.4` overlap weight (`0.4 / |JD|`). The `0.6` cosine term is a whole-list property, so it is deliberately *not* split per skill — the card says so instead of faking it.
+
+Editing either text input immediately invalidates the previous score and saved interview session. Both skill lists remain editable even when extraction finds nothing; pending edits are serialized and late responses cannot restore a reset session. Returning from interview restores the last successful analysis. CV/JD text is stored in this browser's `localStorage`; use **Xoá** to clear it on a shared device.
+
+The header distinguishes **Gemini configured** from a verified successful call. Requests have deadlines (health 5 s, extraction/match 60 s, interview 200 s). Missing-key errors explain the 503; failed regeneration clears old questions rather than presenting them as new. Gap analysis works without a Gemini key.
+
+```bash
+cd frontend
+npm ci
+npm run typecheck
+npm run lint
+npx playwright install chromium
+npm run test:e2e
+npm run build
+```
+
+Playwright starts a separate dev server on port 3100 and mocks API responses for repeatable success/error/race-condition tests. Do not run a local production build concurrently with a dev server sharing `.next`. The Docker build uses its own filesystem.
+
+Dependency audit on 2026-11-29: **0 known vulnerabilities** (`npm audit`). Targeted overrides use PostCSS 8.5.32 inside Next and minimatch 11.0.5 inside typescript-estree; Next remains 15.5.29. This replaces the earlier, incorrect claim that fixing those advisories required Next 16. An audit result is not a guarantee that the application is vulnerability-free.
 
 ## Inference backends
 
@@ -132,11 +246,11 @@ The same weights can be served two ways — `JOBMATCH_MODEL_BACKEND=onnx|transfo
 | **ONNX Runtime** | **12.2 ms** | 37.3 ms | default — 2.5× faster than PyTorch on CPU |
 | transformers (PyTorch) | 30.5 ms | 54.3 ms | easier to debug, higher memory |
 
-Reproduce with `python scripts/benchmark.py`. The short-sentence numbers match Proj 1's published benchmark (ONNX 12.55 ms, PyTorch 35.39 ms), which confirms this service runs the same model in the same way.
+Reproduce with `python ../scripts/benchmark.py` from `backend/`. The short-sentence numbers match Proj 1's published benchmark (ONNX 12.55 ms, PyTorch 35.39 ms), which confirms this service runs the same model in the same way.
 
 ## Skill normalisation
 
-The model returns the casing used in the source text, so `ReactJS`, `reactjs` and `K8s` would look like three different skills. `app/services/normalizer.py` canonicalises them through a synonym map:
+The model returns the casing used in the source text, so `ReactJS`, `reactjs` and `K8s` would look like three different skills. `backend/app/services/normalizer.py` canonicalises them through a synonym map:
 
 | In the text | Normalised |
 |---|---|
@@ -154,47 +268,66 @@ Set `"normalize": false` to get the raw model output.
 
 ```
 jobmatch/
-├── app/
-│   ├── main.py              # FastAPI app, /health, CORS
-│   ├── config.py            # env-driven settings
-│   ├── schemas.py           # Pydantic v2 request/response models
-│   ├── dependencies.py      # model singleton
-│   ├── routers/
-│   │   ├── skills.py        # /extract-skills
-│   │   ├── match.py         # /match
-│   │   └── interview.py     # /interview-prep
-│   ├── prompts/interview.txt
-│   └── services/
-│       ├── ner_model.py     # checkpoint bootstrap + inference (ONNX / PyTorch)
-│       ├── normalizer.py    # synonym map
-│       ├── matcher.py       # skill gap + hybrid score (pure functions)
-│       └── gemini.py        # Gemini REST client (httpx, no SDK)
-├── models/phobert-ner/       # checkpoint (gitignored — auto-downloaded)
+├── backend/
+│   ├── app/
+│   │   ├── main.py          # FastAPI app, /health, CORS
+│   │   ├── config.py        # env-driven settings
+│   │   ├── schemas.py       # Pydantic v2 request/response models
+│   │   ├── routers/         # /extract-skills, /match, /interview-prep
+│   │   ├── prompts/         # Gemini prompt templates
+│   │   └── services/        # NER, PDF, matcher and Gemini clients
+│   ├── tests/               # 170 checks, including 4 opt-in real OCR tests
+│   ├── Dockerfile
+│   ├── pyproject.toml
+│   └── requirements.txt
+├── models/phobert-ner/      # checkpoint (gitignored — auto-downloaded)
 ├── scripts/benchmark.py     # latency benchmark
-├── tests/                   # 58 tests: normaliser, matcher, API end-to-end
+├── frontend/                # Next.js 15 frontend (see "Web app")
+│   └── src/{app,components,lib}/
+├── infra/docker-compose.yml # local API + frontend stack
 └── .github/workflows/       # CI: lint + unit tests + API tests with weights
 ```
 
 ## Tests
 
 ```bash
+cd backend
 python -m pytest              # everything (downloads the weights on first run)
 python -m pytest -m "not slow"  # only the tests that need no weights
-ruff check app scripts tests
+ruff check app ../scripts tests
 ```
 
-CI runs all three: lint, unit tests, and the API tests with the real checkpoint pulled from the Proj 1 release.
+CI is configured for four jobs: ruff, unit tests, frontend (ESLint + typecheck + production build + Playwright), and API tests with the real checkpoint and Tesseract/vie/eng. See the [workflow runs](https://github.com/phamthaic4/jobmatch/actions/workflows/ci.yml) for the current hosted result; passing local checks alone does not establish GitHub CI success.
 
-58 tests: normaliser, matcher (pure functions, no weights), and API end-to-end. The Gemini route is exercised through `httpx.MockTransport`, so the suite passes with no API key and no network.
+**170 backend checks** cover normalisation, matching, API validation, PDF limits/errors, overlapping NER windows, OCR/image validation, language/tool failures, timeouts, EXIF, transparency and the OCR health flag. On 2026-11-29, **170 passed on Windows and Linux Docker `--network none`** with `JOBMATCH_TEST_OCR=1`; normal local runs skip the 4 opt-in real OCR tests. Gemini responses are mocked, so no key is required. 5 tests need the real model (one is also an OCR test), including skill detection at the end of a long PDF. The 20 deterministic window cases exercise both ONNX and Torch adapters with synthetic logits, not a new model-accuracy evaluation.
+
+**39 mocked Playwright tests** passed on dev and production web Docker on 2026-11-29: success/errors, empty skills, invalid storage, reset/navigation races, PDF/image preview/cache/edit/retry/drop, Unicode/XSS-safe highlights, editing JD during upload, source limits, OCR configuration errors, MIME mismatches, warnings, health/legacy-API labels and mobile layout. Mocked tests are UI regressions, not proof that a running API supports OCR.
+
+**One separate real-API browser test** passed through the recreated production Compose stack using a user-provided one-page image-only CV (~539 KiB). OCR returned HTTP 200 with **3131 code points and 62 detected mentions**; preview did not auto-match. A full-stack sample JD then matched eight target skills; session navigation, warnings, reset and the 320 px viewport worked. The initial HTTP 422 was reproduced against a stale 09/11 API container without OCR before replacing it. The private CV is not included in the repository. OCR still misreads tokens such as `HTML5` as `HTMLS`, and NER still produces spurious skills on English text; these functional checks do not establish extraction accuracy or completeness.
+
+To repeat the real-browser check with your own local document (no API mocks or Gemini calls):
+
+```powershell
+cd frontend
+$env:PLAYWRIGHT_BASE_URL = "http://127.0.0.1:3000"
+$env:JOBMATCH_SMOKE_DOCUMENT = "C:/path/to/cv.pdf"
+npm run test:e2e -- --grep "real document"
+```
+
+`tests/document-live.spec.ts` is skipped unless that path is supplied and requires the current running API with OCR enabled. Screenshots/traces may contain CV text; keep outputs private. The default dev regression run is **39 passed, 1 skipped**; the verified production run with the document supplied was **40 passed**.
+
+Separate real-browser checks through Compose on 2026-11-09 used a Vietnamese PDF: 173 code points preserved, repeated source mentions highlighted, no automatic matching on upload, score **0.5701 → 0.7809** after adding SQL. Scanned, encrypted and corrupt PDFs showed actionable errors; a partial empty-page warning survived navigation; editing/reset cleared stale results; the 320 px viewport had no page overflow or JavaScript page errors. This is a functional smoke test, not evaluation on a representative CV dataset. Earlier text/Gemini checks on 2026-11-08 returned sample score 0.7952 → 0.9002 and exactly 1/1 and 10/10 questions (2.03 s / 7.54 s).
 
 ## Roadmap
 
 - [x] **Week 6** — FastAPI skeleton, model integration, `POST /extract-skills`, `GET /health`
 - [x] **Week 7** — `POST /match` (matched / missing / extra + hybrid score) and `POST /interview-prep` (Gemini)
-- [ ] **Week 8** — Next.js 15 + TypeScript frontend: CV/JD panels, gap panel, interview panel
-- [ ] **Week 9** — PDF upload, inline skill highlighting, Dockerfile + docker-compose
+- [x] **Week 8** — Next.js 15 + TypeScript frontend: CV/JD panels, editable skill chips, gap panel, interview panel
+- [x] **Week 9 · packaging** — API + web Dockerfiles, offline ONNX and local Compose verified
+- [x] **Week 9 · PDF/UI** — bounded PDF upload + editable preview, Unicode source highlights, actual request progress, long-document windows; local Docker verified
+- [x] **OCR extension** — opt-in JPG/PNG/scanned-page OCR, bounded worker, language/error handling and regression coverage; Windows/offline Linux Docker and real-browser scanned-CV smoke verified 2026-11-29
 - [ ] **Week 10** — deploy (Railway API + Vercel web), public demo URL
-- [ ] **Week 11** — `/rank` recruiter mode *(only if the demo is live)*
+- [ ] **Week 11** — `POST /infer-skills`: Gemini *proposes* skills the text only implies ("built an e-wallet" → payment security), each with the source sentence as evidence; the user approves them as chips before `/match` ever sees them. The LLM never writes to `matched` / `missing` / `score`. Then `/rank` recruiter mode *(only if the demo is live)*
 - [ ] **Week 12** — README, demo video, CV
 
 ## Related project

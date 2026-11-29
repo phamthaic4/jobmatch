@@ -74,4 +74,5 @@ def health() -> HealthResponse:
         model_dir=str(settings.model_dir),
         version=settings.version,
         gemini_configured=bool(settings.google_api_key),
+        ocr_enabled=settings.enable_ocr,
     )

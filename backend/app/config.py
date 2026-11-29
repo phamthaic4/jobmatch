@@ -6,7 +6,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MODEL_DIR = ROOT / "models" / "phobert-ner"
 
 # .env is optional: on a deployed platform the values come from real env vars.
@@ -34,6 +34,10 @@ class Settings:
     allow_model_download: bool = True
     max_text_length: int = 8000
 
+    # OCR is optional; text PDFs and JSON work without Tesseract.
+    enable_ocr: bool = False
+    tesseract_cmd: str = ""
+
     # Gemini (POST /interview-prep). Empty key = endpoint returns 503.
     google_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
@@ -48,6 +52,8 @@ class Settings:
             model_backend=os.getenv("JOBMATCH_MODEL_BACKEND", cls.model_backend).lower(),
             allow_model_download=_env_bool("JOBMATCH_ALLOW_DOWNLOAD", cls.allow_model_download),
             max_text_length=int(os.getenv("JOBMATCH_MAX_TEXT_LENGTH", cls.max_text_length)),
+            enable_ocr=_env_bool("JOBMATCH_ENABLE_OCR", cls.enable_ocr),
+            tesseract_cmd=os.getenv("JOBMATCH_TESSERACT_CMD", cls.tesseract_cmd).strip(),
             google_api_key=os.getenv("GOOGLE_API_KEY", cls.google_api_key).strip(),
             gemini_model=os.getenv("JOBMATCH_GEMINI_MODEL", cls.gemini_model),
             gemini_base_url=os.getenv(

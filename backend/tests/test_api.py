@@ -102,6 +102,15 @@ def test_health_reports_model_state(client):
     assert body["status"] in {"ok", "degraded"}
     assert "backend" in body
     assert isinstance(body["gemini_configured"], bool)
+    assert body["ocr_enabled"] is settings.enable_ocr
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_health_distinguishes_ocr_opt_in_from_model_health(client, monkeypatch, enabled):
+    import app.main as main
+
+    monkeypatch.setattr(main, "settings", replace(settings, enable_ocr=enabled))
+    assert client.get("/health").json()["ocr_enabled"] is enabled
 
 
 def test_openapi_schema_is_served(client):
@@ -247,6 +256,31 @@ def test_interview_prep_returns_questions_for_the_gap(client, monkeypatch):
     assert "docker, kubernetes" in prompt
 
 
+@pytest.mark.parametrize("no_proxy", ["localhost,127.0.0.1", "localhost,[::1]"])
+def test_gemini_client_initializes_with_real_proxy_parsing(monkeypatch, no_proxy):
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("NO_PROXY", no_proxy)
+    monkeypatch.setattr(gemini_service, "_TRANSPORT", None)
+    with gemini_service._client() as http_client:
+        assert http_client.trust_env is ("[::1]" not in no_proxy)
+
+
+def test_interview_prep_survives_a_bracketed_ipv6_no_proxy(client, monkeypatch):
+    """httpx 0.28 cannot parse ``NO_PROXY=[::1]`` — the call must still work."""
+    monkeypatch.setenv("NO_PROXY", "localhost,.localhost,127.0.0.1,127.0.0.0/8,[::1],::1")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_gemini_ok())
+
+    _mock_gemini(monkeypatch, handler)
+
+    response = client.post(
+        "/interview-prep", json={"cv_skills": CV_SKILLS, "jd_skills": JD_SKILLS}
+    )
+    assert response.status_code == 200
+    assert len(response.json()["questions"]) == 5
+
+
 def test_interview_prep_falls_back_to_jd_when_nothing_is_missing(client, monkeypatch):
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=_gemini_ok())
@@ -319,6 +353,41 @@ def test_interview_prep_rejects_malformed_gemini_json(client, monkeypatch):
 
     response = client.post(
         "/interview-prep", json={"cv_skills": CV_SKILLS, "jd_skills": JD_SKILLS}
+    )
+    assert response.status_code == 502
+
+
+@pytest.mark.parametrize("payload", [
+    [],
+    {"candidates": [None]},
+    {"candidates": [{"content": {"parts": [{"text": None}]}}]},
+    {"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": []}}]},
+])
+def test_interview_prep_rejects_invalid_response_shapes(client, monkeypatch, payload):
+    _mock_gemini(monkeypatch, lambda request: httpx.Response(200, json=payload))
+    response = client.post(
+        "/interview-prep", json={"cv_skills": CV_SKILLS, "jd_skills": JD_SKILLS}
+    )
+    assert response.status_code == 502
+
+
+@pytest.mark.parametrize("field,value", [("why", ""), ("skill", None), ("question", 42),
+                                          ("difficulty", "unknown")])
+def test_interview_prep_rejects_incomplete_questions(client, monkeypatch, field, value):
+    questions = [dict(question) for question in GEMINI_QUESTIONS]
+    questions[0][field] = value
+    _mock_gemini(monkeypatch, lambda request: httpx.Response(200, json=_gemini_ok(questions)))
+    response = client.post(
+        "/interview-prep", json={"cv_skills": CV_SKILLS, "jd_skills": JD_SKILLS}
+    )
+    assert response.status_code == 502
+
+
+def test_interview_prep_rejects_wrong_question_count(client, monkeypatch):
+    _mock_gemini(monkeypatch, lambda request: httpx.Response(200, json=_gemini_ok()))
+    response = client.post(
+        "/interview-prep",
+        json={"cv_skills": CV_SKILLS, "jd_skills": JD_SKILLS, "num_questions": 1},
     )
     assert response.status_code == 502
 

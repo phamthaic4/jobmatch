@@ -229,11 +229,6 @@ class SkillExtractor:
         attention_mask.append(1)
         word_ids.append(-1)
 
-        if len(input_ids) > MAX_LENGTH:
-            input_ids = input_ids[: MAX_LENGTH - 1] + [sep_id]
-            attention_mask = attention_mask[: MAX_LENGTH - 1] + [1]
-            word_ids = word_ids[: MAX_LENGTH - 1] + [-1]
-
         return words, input_ids, attention_mask, word_ids
 
     def _encode_word(self, word: str) -> tuple[int, ...]:
@@ -243,19 +238,70 @@ class SkillExtractor:
             cached = tuple(self.tokenizer.encode(word, add_special_tokens=False))
             self._word_cache[word] = cached
         return cached
+
+    def _predict_word_labels(
+        self, input_ids: list[int], attention_mask: list[int], word_ids: list[int]
+    ) -> dict[int, str]:
+        """Choose each word's best-context first subword across overlapping windows."""
+        if len(input_ids) <= MAX_LENGTH:
+            predictions = self._predict(input_ids, attention_mask)
+            word_labels: dict[int, str] = {}
+            for word_id, prediction in zip(word_ids, predictions):
+                if word_id >= 0 and word_id not in word_labels:
+                    word_labels[word_id] = self.id2label.get(int(prediction), "O")
+            return word_labels
+
+        capacity = MAX_LENGTH - 2  # reserve CLS and SEP in every window
+        payload_end = len(input_ids) - 1
+        word_ends = {word_id: i + 1 for i, word_id in enumerate(word_ids) if word_id >= 0}
+        word_labels: dict[int, str] = {}
+        scores: dict[int, tuple[int, int]] = {}
+        start = 1
+
+        while start < payload_end:
+            end = min(start + capacity, payload_end)
+            # Back up to a word boundary, unless this word alone exceeds capacity.
+            if end < payload_end:
+                boundary = end
+                while boundary > start and word_ids[boundary] == word_ids[boundary - 1]:
+                    boundary -= 1
+                if boundary > start:
+                    end = boundary
+
+            window_ids = [input_ids[0]] + input_ids[start:end] + [input_ids[-1]]
+            window_mask = [attention_mask[0]] + attention_mask[start:end] + [attention_mask[-1]]
+            predictions = self._predict(window_ids, window_mask)
+            for position in range(start, end):
+                word_id = word_ids[position]
+                if word_id < 0 or word_id == word_ids[position - 1]:
+                    continue  # only the global first subword may supply the label
+                left = position - start
+                right = max(0, end - word_ends[word_id])
+                score = (min(left, right), left + right)
+                if word_id not in scores or score > scores[word_id]:
+                    scores[word_id] = score
+                    word_labels[word_id] = self.id2label.get(
+                        int(predictions[position - start + 1]), "O"
+                    )
+
+            if end == payload_end:
+                break
+            # Roughly half-window overlap, aligned to the beginning of a word.
+            next_start = max(start + 1, end - capacity // 2)
+            while next_start > start and word_ids[next_start] == word_ids[next_start - 1]:
+                next_start -= 1
+            # A very long word can consume the overlap: advance rather than loop.
+            start = next_start if next_start > start else end
+
+        return word_labels
+
     def extract(self, text: str) -> list[SkillSpan]:
         """Extract skill spans (with character offsets) from `text`."""
         if not text.strip():
             return []
 
         words, input_ids, attention_mask, word_ids = self._tokenize(text)
-        predictions = self._predict(input_ids, attention_mask)
-
-        # keep the label of the first subword of each word
-        word_labels: dict[int, str] = {}
-        for word_id, prediction in zip(word_ids, predictions):
-            if word_id >= 0 and word_id not in word_labels:
-                word_labels[word_id] = self.id2label.get(int(prediction), "O")
+        word_labels = self._predict_word_labels(input_ids, attention_mask, word_ids)
 
         # group consecutive B-/I-SKILL into spans; "(" and ")" never break a span
         raw: list[list] = []

@@ -2,8 +2,12 @@
 *.py[cod]
 .venv/
 .env
+.env.*
+!.env.example
+!.env.local.example
 .pytest_cache/
 .ruff_cache/
+pytest-cache-files-*/
 
 # Checkpoints are large; fetch them from the Proj 1 release instead
 models/*
@@ -13,3 +17,9 @@ models/*
 PROJECT_PLAN.md
 HANDOFF.md
 
+# Locally installed Exa skill
+/.agents/skills/build-with-exa/
+/skills-lock.json
+
+# Local editor/agent configuration (may contain machine-specific MCP credentials)
+/.perch/

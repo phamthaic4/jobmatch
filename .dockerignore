@@ -1,0 +1,17 @@
+*
+!backend/
+!backend/requirements.txt
+!backend/app/
+!backend/app/**
+!backend/Dockerfile
+!models/
+!models/phobert-ner/
+!models/phobert-ner/model.onnx
+!models/phobert-ner/config.json
+!models/phobert-ner/tokenizer_config.json
+!models/phobert-ner/vocab.txt
+!models/phobert-ner/bpe.codes
+!models/phobert-ner/added_tokens.json
+**/__pycache__
+**/*.pyc
+**/.env*
