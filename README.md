@@ -2,7 +2,7 @@
 
 CV–JD skill gap analyzer. Paste a CV or upload a PDF, review the extracted text, and add a job description. Optional OCR also reads JPG/PNG and scanned PDF pages. The API extracts IT skills with a **custom fine-tuned PhoBERT NER model**, compares them, and turns the gaps into interview questions with Gemini.
 
-> **Status (2026-11-29):** **170 backend tests passed on Windows and offline Linux Docker**, including real Tesseract and OCR → NER checks. **39 mocked Chromium regressions passed on dev and production Docker**, plus **one opt-in real-browser test with a user-provided scanned CV** against the running API (40 passed in that production run). Both local Compose services were rebuilt/recreated and are healthy; OCR is enabled in the current local API container. Public deployment remains pending. Gemini live checks are from 2026-11-08, not rerun today. ONNX **12.2 ms** is a short-sentence benchmark, not PDF/OCR latency.
+> **Status (2026-12-03, production preparation):** **225 backend tests passed on Windows** (4 OCR tests opt-in skipped; **226–229 passed** in offline Linux Docker with real OCR/NER). **42 mocked Chromium regressions passed** on dev and isolated production Docker; one synthetic document browser test against real API/OCR/model passed separately. API builds without local weights; dynamic `PORT`, `/ready`, exact-origin CORS, ASGI request guardrails, and an **OCI Always Free A1 + Caddy HTTPS** production Compose stack (`infra/docker-compose.prod.yml` + `infra/Caddyfile`) are ready. Public deployment is pending OCI VM provisioning; Gemini live checks remain from 2026-11-08. ONNX **12.2 ms** is a short-sentence benchmark, not PDF/OCR latency.
 
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141-009688.svg)](https://fastapi.tiangolo.com/)
@@ -81,24 +81,23 @@ curl -X POST http://127.0.0.1:8000/extract-skills \
 
 ## Docker (local)
 
-Install Docker with a Linux engine and Compose. Before the first build, download the
-model using the Python environment above (or reuse an existing local checkpoint):
+Install Docker with a Linux engine and Compose. Run from the repository root;
+no local model files are required for the build:
 
 ```bash
-cd backend
-python -c "from app.config import settings; from app.services.ner_model import ensure_model; ensure_model(settings.model_dir, 'onnx', settings.model_release_base)"
-cd ..
 docker compose --env-file .env -f infra/docker-compose.yml up --build -d --wait
 docker compose --env-file .env -f infra/docker-compose.yml ps
 ```
 
 Open <http://127.0.0.1:3000> and <http://127.0.0.1:8000/docs>.
-The build expects the six ONNX/tokenizer files under `models/phobert-ner/`, verifies
-the ONNX checksum, and bakes them into the API image. Runtime model downloads are
-disabled; both containers run as non-root users. Readiness checks the loaded model,
-not just HTTP 200. The first build is large and needs network access for packages.
-The API dependency stage uses a BuildKit pip cache and 120-second read timeout with
-retries for large CPU PyTorch downloads; this cache stays outside the runtime image.
+An independent build stage downloads pinned ONNX/tokenizer release assets, verifies
+**both SHA-256 checksums**, and bakes only the six required files into the API image.
+Run with `docker build -t jobmatch-api:local backend` from the repo root. Weights and
+`.env` are excluded from the build context. Runtime model downloads are
+disabled; both containers run as non-root users. `/ready` requires a loaded model,
+not just a 200 liveness response. The first build is large and needs network access
+for packages and weights; large downloads have timeouts/retries and use normal
+Docker layer caching, without provider-specific cache mounts.
 
 The explicit `--env-file .env` reads runtime settings from the root `.env` even though
 the Compose file lives in `infra/`; no key is baked into
@@ -107,14 +106,19 @@ Only loopback ports are exposed. `NEXT_PUBLIC_API_URL` is a **build-time browser
 use `http://127.0.0.1:8000` locally, not `http://api:8000`. A different URL requires
 rebuilding the web image. Stop these services with `docker compose -f infra/docker-compose.yml stop`.
 
-This is local packaging, not public deployment. Production still needs domain-specific
-CORS, HTTPS, resource sizing and hosted smoke tests.
+This is local packaging, not public deployment. For $0 public hosting on an OCI Always Free
+A1 VM, see [`infra/docker-compose.prod.yml`](infra/docker-compose.prod.yml),
+[`infra/Caddyfile`](infra/Caddyfile), and the [deployment runbook](docs/DEPLOYMENT.md). In
+production, Caddy terminates automatic Let's Encrypt HTTPS and routes both API and web behind
+one domain (`NEXT_PUBLIC_API_URL=/`, full **5 MiB** upload limit, empty `JOBMATCH_CORS_ORIGINS`),
+while keeping internal ports unexposed.
 
 ## Endpoints
 
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/health` | Liveness probe + model status |
+| `GET` | `/ready` | Readiness: HTTP 503 when model startup failed; use for hosting healthchecks |
 | `POST` | `/extract-skills` | Extract skills from a CV / job description |
 | `POST` | `/match` | Compare CV skills vs JD skills → matched / missing / extra + hybrid score |
 | `POST` | `/interview-prep` | Turn the skill gap into interview questions (Gemini; needs `GOOGLE_API_KEY`) |
@@ -276,7 +280,7 @@ jobmatch/
 │   │   ├── routers/         # /extract-skills, /match, /interview-prep
 │   │   ├── prompts/         # Gemini prompt templates
 │   │   └── services/        # NER, PDF, matcher and Gemini clients
-│   ├── tests/               # 170 checks, including 4 opt-in real OCR tests
+│   ├── tests/               # 226 checks, including 4 opt-in real OCR tests
 │   ├── Dockerfile
 │   ├── pyproject.toml
 │   └── requirements.txt
@@ -299,11 +303,11 @@ ruff check app ../scripts tests
 
 CI is configured for four jobs: ruff, unit tests, frontend (ESLint + typecheck + production build + Playwright), and API tests with the real checkpoint and Tesseract/vie/eng. See the [workflow runs](https://github.com/phamthaic4/jobmatch/actions/workflows/ci.yml) for the current hosted result; passing local checks alone does not establish GitHub CI success.
 
-**170 backend checks** cover normalisation, matching, API validation, PDF limits/errors, overlapping NER windows, OCR/image validation, language/tool failures, timeouts, EXIF, transparency and the OCR health flag. On 2026-11-29, **170 passed on Windows and Linux Docker `--network none`** with `JOBMATCH_TEST_OCR=1`; normal local runs skip the 4 opt-in real OCR tests. Gemini responses are mocked, so no key is required. 5 tests need the real model (one is also an OCR test), including skill detection at the end of a long PDF. The 20 deterministic window cases exercise both ONNX and Torch adapters with synthetic logits, not a new model-accuracy evaluation.
+**226 backend checks** cover normalisation, matching, API/document validation, overlapping NER windows, OCR, bounded token caching, verified model artifacts, production configuration/PORT/readiness, CORS, streamed body limits, rate/concurrency guards and failure/cancellation cleanup. On 2026-11-29, the new image passed **226 tests with `--network none` and a 2 GiB/2-CPU cap**, including real Tesseract/model tests; Windows passed **222 with 4 opt-in OCR tests skipped**. Gemini is mocked. 5 tests need the real model (one is also OCR), including detection at the end of a long PDF. Deterministic window cases exercise ONNX/Torch adapters with synthetic logits, not a new accuracy evaluation.
 
-**39 mocked Playwright tests** passed on dev and production web Docker on 2026-11-29: success/errors, empty skills, invalid storage, reset/navigation races, PDF/image preview/cache/edit/retry/drop, Unicode/XSS-safe highlights, editing JD during upload, source limits, OCR configuration errors, MIME mismatches, warnings, health/legacy-API labels and mobile layout. Mocked tests are UI regressions, not proof that a running API supports OCR.
+**41 mocked Playwright tests** passed on dev and isolated production web Docker on 2026-11-29: the existing Analyzer/document/session/mobile regressions plus busy/rate-limited interview errors that must not claim the API key is missing. An additional synthetic PNG browser test exercised the new running API/OCR/model, preview, match, navigation, warnings, reset and mobile (**42 passed** production). The separate CLI smoke verified two parallel text extractions, exact allowed/rejected CORS origins and synthetic PNG/JPEG/scanned-PDF OCR without Gemini. These are functional checks, not accuracy or worst-case load benchmarks.
 
-**One separate real-API browser test** passed through the recreated production Compose stack using a user-provided one-page image-only CV (~539 KiB). OCR returned HTTP 200 with **3131 code points and 62 detected mentions**; preview did not auto-match. A full-stack sample JD then matched eight target skills; session navigation, warnings, reset and the 320 px viewport worked. The initial HTTP 422 was reproduced against a stale 09/11 API container without OCR before replacing it. The private CV is not included in the repository. OCR still misreads tokens such as `HTML5` as `HTMLS`, and NER still produces spurious skills on English text; these functional checks do not establish extraction accuracy or completeness.
+**Earlier private-CV browser check (2026-11-29):** the previous recreated Compose stack processed a user-provided one-page image-only CV (~539 KiB). OCR returned HTTP 200 with **3131 code points and 62 detected mentions**; preview did not auto-match. A full-stack sample JD matched eight target skills; session navigation, warnings, reset and the 320 px viewport worked. The initial HTTP 422 was reproduced against a stale 09/11 API container without OCR before replacing it. This private-CV check was not rerun for production preparation; the CV is not in Git. OCR still misreads `HTML5` as `HTMLS`, and NER produces spurious skills on English text; functional checks do not establish accuracy/completeness.
 
 To repeat the real-browser check with your own local document (no API mocks or Gemini calls):
 
@@ -314,7 +318,7 @@ $env:JOBMATCH_SMOKE_DOCUMENT = "C:/path/to/cv.pdf"
 npm run test:e2e -- --grep "real document"
 ```
 
-`tests/document-live.spec.ts` is skipped unless that path is supplied and requires the current running API with OCR enabled. Screenshots/traces may contain CV text; keep outputs private. The default dev regression run is **39 passed, 1 skipped**; the verified production run with the document supplied was **40 passed**.
+`tests/document-live.spec.ts` is skipped unless that path is supplied and requires the current running API with OCR enabled. For a different test API URL set `PLAYWRIGHT_API_URL` to match the web bundle's `NEXT_PUBLIC_API_URL`. Screenshots/traces may contain CV text; keep outputs private. Current default dev result: **41 passed, 1 skipped**; isolated production with a generated synthetic document: **42 passed**. The earlier private-CV checkpoint was **40 passed**.
 
 Separate real-browser checks through Compose on 2026-11-09 used a Vietnamese PDF: 173 code points preserved, repeated source mentions highlighted, no automatic matching on upload, score **0.5701 → 0.7809** after adding SQL. Scanned, encrypted and corrupt PDFs showed actionable errors; a partial empty-page warning survived navigation; editing/reset cleared stale results; the 320 px viewport had no page overflow or JavaScript page errors. This is a functional smoke test, not evaluation on a representative CV dataset. Earlier text/Gemini checks on 2026-11-08 returned sample score 0.7952 → 0.9002 and exactly 1/1 and 10/10 questions (2.03 s / 7.54 s).
 
@@ -326,7 +330,7 @@ Separate real-browser checks through Compose on 2026-11-09 used a Vietnamese PDF
 - [x] **Week 9 · packaging** — API + web Dockerfiles, offline ONNX and local Compose verified
 - [x] **Week 9 · PDF/UI** — bounded PDF upload + editable preview, Unicode source highlights, actual request progress, long-document windows; local Docker verified
 - [x] **OCR extension** — opt-in JPG/PNG/scanned-page OCR, bounded worker, language/error handling and regression coverage; Windows/offline Linux Docker and real-browser scanned-CV smoke verified 2026-11-29
-- [ ] **Week 10** — deploy (Railway API + Vercel web), public demo URL
+- [ ] **Week 10** — free public deploy (OCI Always Free A1 + Caddy HTTPS), public demo URL
 - [ ] **Week 11** — `POST /infer-skills`: Gemini *proposes* skills the text only implies ("built an e-wallet" → payment security), each with the source sentence as evidence; the user approves them as chips before `/match` ever sees them. The LLM never writes to `matched` / `missing` / `score`. Then `/rank` recruiter mode *(only if the demo is live)*
 - [ ] **Week 12** — README, demo video, CV
 

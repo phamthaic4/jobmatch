@@ -12,34 +12,25 @@ The tokenization + post-processing rules are ported from Proj 1
 (`src/predict.py`) so both projects extract exactly the same spans.
 """
 
-import hashlib
 import re
 import time
 import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 
 from transformers import AutoConfig, AutoTokenizer
+
+from ..model_artifacts import RELEASE_FILES, TOKENIZER_MEMBERS
+from ..model_artifacts import sha256 as _sha256
 
 # Keeps technical symbols attached to their word: C/C++, CI/CD, C#, .NET
 TOKEN_RE = re.compile(r"(?:[^\W_]+[./+#_]*)+|_+|[^\w\s]+", re.UNICODE)
 
 MAX_LENGTH = 128
-
-RELEASE_FILES = {
-    "model.onnx": "a0548653873512d3750033ea2d8089f3f6bf761d0d1f1b83ef3ed248d8ec06ed",
-    "model.safetensors": "f047aea77ab031a4e8d826da8a379886b571d755156177daea9c888611557db2",
-    "tokenizer.zip": "59c747474ae5e17eb7ef96d59e6867d3178f5a8ccfd3510e7fc5adbe245801a4",
-}
-
-TOKENIZER_MEMBERS = (
-    "config.json",
-    "tokenizer_config.json",
-    "vocab.txt",
-    "bpe.codes",
-    "added_tokens.json",
-)
+MAX_CACHED_WORDS = 8192
+MAX_CACHED_SUBWORDS = 64
 
 
 class ModelUnavailableError(RuntimeError):
@@ -51,14 +42,6 @@ class SkillSpan:
     skill: str
     start: int
     end: int
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _download(url: str, dest: Path) -> None:
@@ -153,6 +136,7 @@ class SkillExtractor:
         config = AutoConfig.from_pretrained(str(self.model_dir))
         self.id2label = {int(k): v for k, v in config.id2label.items()}
         self._word_cache: dict[str, tuple[int, ...]] = {}
+        self._cache_lock = Lock()
 
         if backend == "onnx":
             import onnxruntime as ort
@@ -232,12 +216,16 @@ class SkillExtractor:
         return words, input_ids, attention_mask, word_ids
 
     def _encode_word(self, word: str) -> tuple[int, ...]:
-        """Token ids for one word — memoised because JDs repeat the same words."""
-        cached = self._word_cache.get(word)
-        if cached is None:
-            cached = tuple(self.tokenizer.encode(word, add_special_tokens=False))
-            self._word_cache[word] = cached
-        return cached
+        """Bounded FIFO cache; arbitrary CV vocabulary must not grow memory forever."""
+        with self._cache_lock:
+            cached = self._word_cache.get(word)
+            if cached is None:
+                cached = tuple(self.tokenizer.encode(word, add_special_tokens=False))
+                if len(cached) <= MAX_CACHED_SUBWORDS:
+                    if len(self._word_cache) >= MAX_CACHED_WORDS:
+                        self._word_cache.pop(next(iter(self._word_cache)))
+                    self._word_cache[word] = cached
+            return cached
 
     def _predict_word_labels(
         self, input_ids: list[int], attention_mask: list[int], word_ids: list[int]

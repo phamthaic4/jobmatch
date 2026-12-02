@@ -1,0 +1,60 @@
+name: jobmatch-prod
+
+services:
+  api:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    environment:
+      JOBMATCH_ENV: production
+      JOBMATCH_CORS_ORIGINS: ${JOBMATCH_CORS_ORIGINS:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      JOBMATCH_GEMINI_MODEL: ${JOBMATCH_GEMINI_MODEL:-gemini-2.5-flash}
+      JOBMATCH_ENABLE_OCR: ${JOBMATCH_ENABLE_OCR:-0}
+      JOBMATCH_MAX_CONCURRENT_REQUESTS: ${JOBMATCH_MAX_CONCURRENT_REQUESTS:-2}
+      JOBMATCH_REQUESTS_PER_MINUTE: ${JOBMATCH_REQUESTS_PER_MINUTE:-120}
+      JOBMATCH_INTERVIEW_REQUESTS_PER_MINUTE: ${JOBMATCH_INTERVIEW_REQUESTS_PER_MINUTE:-6}
+    expose:
+      - "8000"
+    mem_limit: 4g
+    init: true
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ../frontend
+      args:
+        NEXT_PUBLIC_API_URL: /
+        NEXT_PUBLIC_MAX_DOCUMENT_BYTES: "5242880"
+    expose:
+      - "3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    mem_limit: 512m
+    init: true
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2.9-alpine
+    environment:
+      JOBMATCH_DOMAIN: ${JOBMATCH_DOMAIN:?Set JOBMATCH_DOMAIN in .env (e.g. 1-2-3-4.sslip.io)}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+    mem_limit: 256m
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -23,6 +23,11 @@ curl -L -o models/phobert-ner/model.onnx \
 
 Set `JOBMATCH_ALLOW_DOWNLOAD=0` to disable downloading (production images).
 
+Docker builds do not use this local directory. A standard-library-only build stage
+downloads and verifies **both** `model.onnx` and `tokenizer.zip` using the pinned
+digests in `backend/app/model_artifacts.py`, then bakes the six runtime files into
+the image. See [deployment](../docs/DEPLOYMENT.md). No checkpoint is committed to Git.
+
 ## Manual layout
 
 ```

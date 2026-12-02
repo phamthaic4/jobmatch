@@ -53,7 +53,7 @@ export function InterviewPanel() {
     } catch (caught) {
       if (version.current !== requestVersion) return;
       const apiError = caught instanceof ApiError ? caught : null;
-      setNoKey(apiError?.status === 503);
+      setNoKey(apiError?.status === 503 && apiError.message.includes("GOOGLE_API_KEY"));
       setError(
         apiError ? apiError.message : "Lỗi không xác định khi gọi /interview-prep.",
       );

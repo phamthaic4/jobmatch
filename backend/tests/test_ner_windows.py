@@ -1,5 +1,6 @@
 """Deterministic full-document inference tests; no checkpoints or downloads."""
 
+from threading import Lock
 from types import SimpleNamespace
 
 import numpy as np
@@ -36,6 +37,7 @@ def make_extractor(request):
         extractor.backend = request.param
         extractor.tokenizer = FakeTokenizer(pieces or {})
         extractor._word_cache = {}
+        extractor._cache_lock = Lock()
         extractor.id2label = {0: "O", 1: "B-SKILL", 2: "I-SKILL"}
         calls = []
 
@@ -209,3 +211,22 @@ def test_empty_text_does_not_invoke_model(make_extractor):
     extractor, calls = make_extractor()
     assert extractor.extract(" \t\r\n") == []
     assert calls == []
+
+
+def test_word_cache_is_bounded_without_changing_tokens(make_extractor, monkeypatch):
+    from app.services import ner_model
+
+    monkeypatch.setattr(ner_model, "MAX_CACHED_WORDS", 2)
+    extractor, _ = make_extractor()
+    first = extractor._encode_word("Python")
+    extractor._encode_word("Docker")
+    extractor._encode_word("Kubernetes")
+    assert len(extractor._word_cache) == 2
+    assert "Python" not in extractor._word_cache
+    assert extractor._encode_word("Python") == first
+
+
+def test_oversized_words_do_not_fill_the_cache(make_extractor):
+    extractor, _ = make_extractor(pieces={"huge": 100})
+    assert len(extractor._encode_word("huge")) == 100
+    assert "huge" not in extractor._word_cache

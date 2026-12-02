@@ -1,7 +1,10 @@
 import { expect, test, type Page } from "@playwright/test";
+import { MAX_DOCUMENT_BYTES } from "@/lib/types";
 
 const sessionKey = "jobmatch.session.v1";
 const apiBase = process.env.PLAYWRIGHT_API_URL ?? "http://127.0.0.1:8000";
+const apiOrigin = new URL(apiBase).origin;
+const apiPaths = new Set(["/health", "/extract-skills", "/match", "/interview-prep"]);
 const analyseButton = (page: Page) => page.getByRole("button", { name: "Phân tích gap", exact: true });
 const score = (page: Page) => page.getByText(/^score \d/);
 const cvInput = (page: Page) => page.getByRole("textbox", { name: "Nội dung CV", exact: true });
@@ -13,6 +16,7 @@ async function mockApi(page: Page) {
     matches: [] as { cv_skills: string[]; jd_skills: string[] }[],
     extracts: [] as string[],
     interviewStatus: 200,
+    interviewError: "GOOGLE_API_KEY is not configured",
     matchStatus: 200,
     beforeMatch: null as (() => Promise<void>) | null,
     beforePdf: null as (() => Promise<void>) | null,
@@ -24,7 +28,8 @@ async function mockApi(page: Page) {
     pdfWarnings: [] as string[],
     ocrEnabled: false as boolean | undefined,
   };
-  await page.route(`${apiBase}/**`, async (route) => {
+  // Same-origin API mocking must not intercept pages, Next chunks or navigation.
+  await page.route((url) => url.origin === apiOrigin && apiPaths.has(url.pathname), async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
     const json = (body: unknown, status = 200) => route.fulfill({
@@ -70,7 +75,7 @@ async function mockApi(page: Page) {
         score_breakdown: { tfidf_cosine: value, overlap_ratio: value, tfidf_weight: 0.6, overlap_weight: 0.4, formula: "0.6 * tfidf_cosine + 0.4 * overlap_ratio" } });
     } else if (path === "/interview-prep") {
       if (state.interviewStatus !== 200) {
-        await json({ detail: "GOOGLE_API_KEY is not configured" }, state.interviewStatus);
+        await json({ detail: state.interviewError }, state.interviewStatus);
         return;
       }
       const { num_questions } = request.postDataJSON() as { num_questions: number };
@@ -225,6 +230,23 @@ test("interview errors do not resurrect old questions", async ({ page }) => {
   await expect(page.locator("ol li")).toHaveCount(5);
 });
 
+for (const [status, message] of [[503, "Máy chủ đang bận. Vui lòng thử lại sau."], [429, "Đã đạt giới hạn yêu cầu của bản demo."]] as const) {
+  test(`interview ${status} guardrail is not misreported as a missing API key`, async ({ page }) => {
+    const api = await mockApi(page);
+    await openAnalysis(page);
+    await expect(score(page)).toBeVisible();
+    await page.getByRole("link", { name: "Luyện phỏng vấn", exact: true }).click();
+    api.interviewStatus = status;
+    api.interviewError = message;
+    await page.getByRole("button", { name: "Sinh câu hỏi", exact: true }).click();
+    const alert = page.locator("main [role='alert']");
+    await expect(alert).toContainText(message);
+    await expect(alert).not.toContainText("GOOGLE_API_KEY");
+    await expect(page.locator("ol li")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Sinh câu hỏi", exact: true })).toBeEnabled();
+  });
+}
+
 test("malformed storage does not crash either route", async ({ page }) => {
   await mockApi(page);
   await page.addInitScript((key) => localStorage.setItem(key, '{"jdSkills":null}'), sessionKey);
@@ -292,6 +314,25 @@ const pdfInput = (page: Page) => page.getByLabel("Tải CV PDF/JPG/PNG hoặc k�
 const pdfFile = { name: "cv.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-test") };
 const cvHighlights = (page: Page) => page.getByLabel("Kỹ năng trong CV gốc", { exact: true });
 
+test("configured document cap is displayed and enforced before upload", async ({ page }) => {
+  const api = await mockApi(page);
+  await page.goto("/");
+  const limitMiB = MAX_DOCUMENT_BYTES / (1024 * 1024);
+  await expect(page.getByText(`Một tệp tối đa ${limitMiB} MiB`, { exact: false })).toBeVisible();
+  await pdfInput(page).setInputFiles({
+    name: "at-limit.pdf", mimeType: "application/pdf", buffer: Buffer.alloc(MAX_DOCUMENT_BYTES),
+  });
+  await expect(cvInput(page)).toHaveValue(api.pdfText);
+  expect(api.pdfCalls).toBe(1);
+  await pdfInput(page).setInputFiles({
+    name: "too-large.pdf", mimeType: "application/pdf", buffer: Buffer.alloc(MAX_DOCUMENT_BYTES + 1),
+  });
+  await expect(page.locator("main [role='alert']")).toContainText(`Tệp vượt quá ${limitMiB} MiB`);
+  expect(api.pdfCalls).toBe(1);
+  expect(api.matches).toHaveLength(0);
+  expect(await stored(page)).toBeNull();
+});
+
 test("PDF preview preserves Unicode offsets, escapes HTML and waits for analysis", async ({ page }) => {
   const api = await mockApi(page);
   api.pdfWarnings = ["Trang 2 không có text; kiểm tra trước khi phân tích."];
@@ -351,7 +392,7 @@ for (const kind of ["wrong-type", "empty", "oversize"] as const) {
     await pdfInput(page).setInputFiles({
       name: kind === "wrong-type" ? "cv.txt" : "cv.pdf",
       mimeType: kind === "wrong-type" ? "text/plain" : "application/pdf",
-      buffer: kind === "oversize" ? Buffer.alloc(5 * 1024 * 1024 + 1) : Buffer.from(kind === "empty" ? "" : "text"),
+      buffer: kind === "oversize" ? Buffer.alloc(MAX_DOCUMENT_BYTES + 1) : Buffer.from(kind === "empty" ? "" : "text"),
     });
     await expect(page.locator("main [role='alert']")).toBeVisible();
     expect(api.pdfCalls).toBe(0);
@@ -484,10 +525,11 @@ for (const kind of ["mime-mismatch", "empty", "oversize"] as const) {
     await expect(score(page)).toBeVisible();
     await pdfInput(page).setInputFiles({
       name: "cv.png", mimeType: kind === "mime-mismatch" ? "image/jpeg" : "image/png",
-      buffer: kind === "oversize" ? Buffer.alloc(5 * 1024 * 1024 + 1) : Buffer.from(kind === "empty" ? "" : "image"),
+      buffer: kind === "oversize" ? Buffer.alloc(MAX_DOCUMENT_BYTES + 1) : Buffer.from(kind === "empty" ? "" : "image"),
     });
     await expect(page.locator("main [role='alert']")).toContainText(
-      kind === "mime-mismatch" ? "không khớp" : kind === "empty" ? "Tệp đang trống" : "Tệp vượt quá 5 MiB",
+      kind === "mime-mismatch" ? "không khớp" : kind === "empty" ? "Tệp đang trống"
+        : `Tệp vượt quá ${MAX_DOCUMENT_BYTES / (1024 * 1024)} MiB`,
     );
     expect(api.pdfCalls).toBe(0);
     await expect(score(page)).toHaveCount(0);

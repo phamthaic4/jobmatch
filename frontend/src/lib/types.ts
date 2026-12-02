@@ -2,7 +2,12 @@ export type SkillSpan = { skill: string; start: number; end: number };
 
 export const MAX_TEXT_CODEPOINTS = 8000;
 export const MAX_PDF_BYTES = 5 * 1024 * 1024;
-export const MAX_DOCUMENT_BYTES = MAX_PDF_BYTES;
+// Explicit deployment cap, independent of same-origin routing. Never raise the API limit.
+const documentLimit = Number(process.env.NEXT_PUBLIC_MAX_DOCUMENT_BYTES ?? MAX_PDF_BYTES);
+if (!Number.isSafeInteger(documentLimit) || documentLimit <= 0 || documentLimit > MAX_PDF_BYTES) {
+  throw new Error("NEXT_PUBLIC_MAX_DOCUMENT_BYTES must be an integer from 1 to 5242880.");
+}
+export const MAX_DOCUMENT_BYTES = documentLimit;
 
 /** Offsets from Python refer to Unicode code points, not UTF-16 units. */
 export function validSpans(text: string, value: unknown): SkillSpan[] {

@@ -1,4 +1,4 @@
-﻿# JobMatch — web
+# JobMatch — web
 
 Next.js 15 (App Router) + TypeScript + Tailwind v4. The UI for the FastAPI service in
 [`../backend/app`](../backend/app) — it contains no matching logic of its own.
@@ -37,7 +37,7 @@ text, source spans, PDF warnings, both skill lists and the gap — so the interv
   full CV/JD text, and generates questions rather than judging the candidate.
 - **Changed input invalidates old results immediately.** Reset clears saved data; late
   responses cannot restore it. Both CV and JD chips remain editable even when empty.
-- **Document upload is a preview, not a score.** One PDF/JPG/PNG up to 5 MiB/8,000 code points; PDF up to 20 pages, OCR images up to 16 million pixels. JPG/PNG and scanned pages require `JOBMATCH_ENABLE_OCR=1` plus Tesseract/vie/eng on the server. Review OCR text/order before analysis; image-only sections within readable PDF pages are not OCR'd.
+- **Document upload is a preview, not a score.** One PDF/JPG/PNG up to 5 MiB / 8,000 code points (`NEXT_PUBLIC_MAX_DOCUMENT_BYTES` can lower the client cap if an upstream proxy has a smaller limit). PDF up to 20 pages, OCR images up to 16 million pixels. JPG/PNG and scanned pages require `JOBMATCH_ENABLE_OCR=1` plus Tesseract/vie/eng on the server. Review OCR text/order before analysis; image-only sections within readable PDF pages are not OCR'd.
 - **Highlights are mentions, not proof of mastery.** They use Unicode code-point spans over exact source text, escape markup, and never invent spans for manual skills. Text edits clear stale evidence.
 - **Progress reflects real requests.** Editing JD while PDF extraction runs preserves that CV request; reset, CV edit or file replacement invalidates it. No simulated percentage.
 - **Storage is local, not private storage.** CV/JD text persists in this browser's
@@ -68,7 +68,7 @@ npm run build
 
 CI job `web` in [`../.github/workflows/ci.yml`](../.github/workflows/ci.yml) is configured for lint,
 typecheck, build and Playwright. See the [workflow runs](https://github.com/phamthaic4/jobmatch/actions/workflows/ci.yml) for hosted results; local checks are not proof of GitHub CI success.
-All **39 mocked Chromium tests passed on dev and production web Docker (2026-11-29)**. An additional opt-in test (`tests/document-live.spec.ts`) passed with a user-provided scanned CV against the recreated production API, without mocks or Gemini calls: **40 passed** in that run. Default local runs skip this document test (**39 passed, 1 skipped**).
+All **41 mocked Chromium tests passed on dev and isolated production web Docker (2026-11-29)**, including busy/quota errors that must not be confused with a missing Gemini key. An additional opt-in test (`tests/document-live.spec.ts`) passed with a generated synthetic document against the new real API/OCR/model: **42 passed** production, no Gemini calls. Default dev runs skip this test (**41 passed, 1 skipped**). The earlier user-provided scanned-CV run was **40 passed** on the previous Compose checkpoint; that private CV was not reused for these changes.
 They exercise navigation, storage, empty skills, PDF/image preview/edit/drop/cache, OCR errors,
 MIME validation, Unicode highlights, request races, errors, timeout recovery and a real 320 px viewport.
 The header distinguishes OCR configuration from model readiness and identifies legacy APIs without an OCR flag. It does not certify engine/language availability. Details and private-document smoke-test commands are in the root README. The test server uses

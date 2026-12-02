@@ -3,7 +3,7 @@
 > Project 2 of the intern portfolio. Backend for the CV–JD skill gap analyzer.
 > Model: [vietnamese-job-skill-ner](https://github.com/phamthaic4/vietnamese-job-skill-ner) (v1.0.0).
 
-> **Hiện tại 2026-11-29:** checkpoint OCR/PDF/UI/Docker local đã xác minh; người dùng đã duyệt commit/push. Xem kết quả rà soát mới ở cuối file. Các số 118/29 và giới hạn "chưa OCR" bên dưới là lịch sử checkpoint 09/11, không phải mô tả bản hiện tại.
+> **Hiện tại 2026-11-29:** checkpoint `7ebe4bd` đã push, CI GitHub xanh. Đợt chuẩn bị production mới đã kiểm local (226 backend / 42 production browser), chưa commit/push/deploy; người dùng chọn chốt ngân sách trước khi tạo dịch vụ cloud. Xem mục cuối file; các số 118/29 và giới hạn "chưa OCR" bên dưới là lịch sử.
 
 ## Week 6 — 2026-10-21 (Backend skeleton + model integration)
 
@@ -277,3 +277,77 @@ Build API đầu tiên dừng khi tải 167.5/209.5 MB CPU PyTorch do read timeo
 - Kiểm chứng lại: Windows **166 passed, 4 skipped** (OCR thật opt-in); Linux Docker **170 passed** với `--network none`, mã nguồn mount read-only, đủ `vie`/`eng` và font fixture. Còn một cảnh báo deprecation TestClient trên Windows.
 - Chromium dev và production Docker: mỗi lượt **39 passed, 1 skipped**; không chạy lại smoke CV cá nhân hoặc gọi Gemini thật. Lần **40 passed** với CV thật ở checkpoint trước vẫn là bằng chứng riêng, không gộp vào lượt mới.
 - Ruff, TypeScript, ESLint và production build đều đạt; build chạy sau khi dev Playwright đã kết thúc để không dùng chung `.next`. `npm audit` báo **0 known vulnerabilities**. Kết quả CI GitHub phải xem workflow run, không suy ra từ các kiểm tra local.
+
+## Chuẩn bị production — 2026-11-29 (sau push `7ebe4bd`)
+
+### Đã làm
+- `d98ce28` + `7ebe4bd` đã push; CI run `46242076018` đã completed/success. Kết quả đó thuộc checkpoint trước, không chứng nhận thay đổi chưa push ở mục này.
+- Docker API có stage stdlib tự tải ONNX/tokenizer từ release v1.0.0, verify **cả hai SHA-256**, chỉ xuất 6 file allowlist; không dùng weights local. Context loại `models/`, `.env` và file riêng. Dùng layer cache chuẩn thay cache mount phụ thuộc service ID Railway; giữ timeout/retry và cả ONNX/PyTorch adapters.
+- `python -m app.serve` dùng `PORT`, một worker; thêm `/ready` trả 503 khi startup model lỗi. `/health` vẫn là liveness 200, không tự khởi tạo/retry model mỗi lần probe.
+- CORS là danh sách exact origins; production mặc định không origin, không wildcard, public origin yêu cầu HTTPS. Compose truyền rõ local origins.
+- Middleware ASGI giới hạn body trước parse (64 KiB match/interview, 5 MiB + 64 KiB extraction), deadline nhận body 30 s, hai POST đang chạy, tối đa một document/một interview. Production thêm quota rolling-minute toàn process 120 và interview 6; 429/503 có Retry-After. Có test stream thiếu/khai sai Content-Length, timeout/disconnect/error/cancel cleanup, CORS trên error và không tin X-Forwarded-For để tính quota.
+- Cache tokenize NER có lock, FIFO 8192 entry ngắn; không giữ word quá 64 subwords. Không đổi tokenization, windows, logits, normalizer hay matcher.
+- UI phân biệt 503 busy với thiếu key; thêm hai regression 503/429. CI chuẩn bị weights qua script verify checksum chung.
+- `docs/DEPLOYMENT.md` có runbook Railway root `/`, Dockerfile path, `/ready`, secrets/CORS/Vercel/memory và smoke. Không thêm legacy railway.toml do docs hiện đánh dấu deprecated. `scripts/smoke_deployment.py` mặc định chỉ dữ liệu giả, Gemini phải opt-in `--interview` riêng.
+
+### Kiểm chứng mới
+| Kiểm tra | Kết quả |
+|---|---|
+| Windows | **222 passed, 4 OCR skipped**, còn TestClient deprecation warning |
+| API image mới, `--network none`, source/tests/scripts read-only, 2 GiB/2 CPU | **226 passed**, gồm Tesseract/model thật và font có sẵn trong image |
+| Chromium dev | **41 passed, 1 skipped** |
+| Production Docker riêng | **42 passed** = 41 mock + 1 browser API/OCR/model thật với PNG tổng hợp, không CV cá nhân/Gemini |
+| Ruff / TypeScript / ESLint / Docker API+web builds | Đạt |
+| CLI smoke stack mới | Ready, CORS allow/reject, 2 NER request song song, score 1.0 cho cùng list, PNG/JPEG/PDF scan thật; **4.05 s**, không Gemini |
+| Runtime port/resource | API `PORT=8765` qua host `18000`, web `18001`; đều healthy, API cap 2 GiB/2 CPU, web 512 MiB/1 CPU, không OOM |
+
+API sau smoke khoảng **847 MiB** theo Docker stats, cgroup peak **1017 MiB** (cách tính khác, gồm cache/kernel); web khoảng **36 MiB**. Image khoảng **1.08 GB API / 97 MB web**. Đây là số cho fixture tổng hợp, không phải peak CV xấu nhất/benchmark tải. Chưa chọn gói chỉ từ số idle; cần headroom và ngân sách được duyệt.
+
+### Ranh giới và bước tiếp
+- Người dùng chọn **chốt ngân sách trước**: không tạo dịch vụ/chi phí cloud, không đăng nhập/copy key sang provider. Runbook không phải xác nhận đã deploy.
+- Đợt này **chưa commit/push**; CI xanh nêu trên chỉ thuộc `7ebe4bd`. Không gọi Gemini thật, không dùng lại CV riêng; không sửa `.env`.
+- Dùng stack kiểm thử riêng; localhost Compose cũ `3000/8000` vẫn healthy và **chưa được thay bằng image production-prep**. Không dùng localhost đó làm bằng chứng cho thay đổi mới.
+- Hai container production-prep tạm đã được dọn sau kiểm thử; giữ image tag `jobmatch-api:production-prep` / `jobmatch-web:production-prep` để tái kiểm. Không dừng container demo cũ.
+- Quota theo process, không authentication/distributed limiter hay trần tiền; cần một worker/replica, provider quota và ngân sách. Giới hạn parser không phải sandbox hoàn chỉnh. Chốt tài khoản/trần chi phí → triển khai và smoke hosted → mới đến `/infer-skills`.
+
+## Tiếp tục sau giới hạn phiên chat — Vercel free-first, 2026-11-29
+
+- Đọc lại working tree: bản sửa mock cùng domain và Dockerfile đã được lưu trước khi phiên bị ngắt. Mock chỉ bắt endpoint API cụ thể, không bắt trang/chunk; frontend Docker mặc định API `/` và upload 4 MiB. Compose/local giữ cấu hình riêng 5 MiB. Không ghi đè các thay đổi production-prep đang có.
+- Tăng độ chặt của `backend/tests/test_vercel_config.py`: kiểm tra cả hai `NEXT_PUBLIC_*` được truyền từ ARG sang ENV trong builder, trước `npm run build`; không chỉ kiểm tra chuỗi default có trong file.
+- Windows backend **225 passed / 4 OCR skipped**; Vercel config sau sửa test **3 passed**. Ruff/ESLint/typecheck sạch, build production cùng domain đạt.
+- Chromium **42 passed / 1 live skipped** ở mỗi cấu hình: dev cùng domain + 4 MiB, production `next start` cùng domain + 4 MiB, dev API localhost khác origin + 5 MiB. Không gộp thành bằng chứng API/OCR thật; toàn bộ 42 test dùng mock.
+- Docker Linux engine không kết nối được; chưa build/retest Docker hoặc kiểm cold start/OCR ở 2 GiB/1 CPU. Production server test cổng 3101 đã được dừng; không dừng container demo cũ hay sửa `.env`.
+- Đọc lại tài liệu Vercel Registry: phí công bố **$0.10/GB**, size tính từ compressed layers/config; chưa xác nhận miễn phí storage, chu kỳ tính phí hay retention ở tài khoản thực. Không suy ra phí tháng từ image size local. **Chưa commit/push image/deploy/login cloud**, không gọi Gemini hoặc dùng CV riêng. Bước tiếp: bật Docker để kiểm local; giải quyết chi phí/chọn host được duyệt trước mọi remote push/deploy.
+
+## Docker đã mở — kiểm Vercel candidate local, 2026-11-29
+
+- Build `jobmatch-api:vercel-prep` và `jobmatch-web:vercel-prep` thành công; API dùng cache model/dependency, web rebuild bundle `/`/4 MiB. Không gọi đây là lượt tải model sạch mới.
+- Linux offline `--network none`, mounts read-only, **2 GiB/1 CPU**, không swap: **229 passed**, gồm model/OCR thật. Font fixture là Arial từ host mount read-only vào path DejaVu mà test tìm; không sửa image để cài font test.
+- Stack tạm riêng: API `PORT=8765`, OCR bật, CORS rỗng, không Gemini key, **2 GiB/1 CPU**; web `PORT=8000`, 512 MiB/1 CPU; Nginx proxy host18001, body cap 4,500,000 byte. Demo cũ 3000/8000 không đổi. Proxy local không phải router Vercel.
+- Start-to-ready **10.74 s** gồm overhead Docker/probe, warm host caches và host còn chạy test song song; không phải hosted cold start. CLI smoke qua proxy **6.39 s**, 2 NER song song + score1.0 + PNG/JPEG/PDF scan thật, không Gemini.
+- Chromium production/proxy **43 passed** = 42 mock + 1 PNG tổng hợp/OCR/NER/match/session/navigation/mobile thật. Body vượt proxy cap trả413; origin không liên quan trả400, không CORS allow header. API/web healthy và non-root.
+- API sau test `docker stats` **1.244 GiB**, cgrouppeak **1,648,021,504 bytes (~1.535 GiB)**, memory.events max/OOM/OOMkill0. Web~50MiB, proxy~15MiB. Peak cao hơn lượt2CPU trước; 2GiB chỉ đã đủ fixture này, không bảo đảm worst-case/hosted scale-out.
+- Dọn đúng ba container/network test vừa tạo sau kiểm chứng, giữ image tag local; không dừng demo/Redis cũ. **Chưa commit/push/deploy**, không cloud login, không sửa `.env`, không Gemini/CV riêng. Blocker còn lại: xác nhận/duyệt phí registry hoặc chọn host đáp ứng miễn phí, rồi mới hosted smoke.
+
+## Ràng buộc ngân sách mới — chỉ miễn phí, 2026-11-29
+
+- User xác nhận **cần miễn phí**, không phải chỉ ưu tiên free-first. Không triển khai Vercel Container Registry có phí storage, không dùng paid plan/trial-credit-only làm phương án lâu dài. Giữ candidate/config cũ làm lịch sử, chưa tự xoá hoặc deploy.
+- Tái đọc docs chính thức: Render Free 512MB không phù hợp API peak~1.535GiB; Hugging Face Docker/Gradio compute yêu cầu paid subscription để tạo (ZeroGPU Gradio ngoại lệ không thay thế Docker API hiện tại).
+- Các lựa chọn cần user quyết: demo trên máy cá nhân qua Cloudflare Quick Tunnel (không phí hosting, máy phải bật, URL tạm/no uptime guarantee, cần duyệt trước khi public); hoặc Oracle Always Free A1 ARM (docs hiện 2OCPU/12GB tổng, có quota/capacity/reclaim, cần kiểm tài khoản và build/test ARM riêng). Chưa tạo tunnel, cloud account hay tài nguyên, chưa kiểm ARM. Không coi điện/mạng máy cá nhân là bằng0.
+
+## Chọn cloud độc lập — OCI Always Free A1, 2026-11-30
+
+- User chọn cloud không phụ thuộc máy cá nhân, với yêu cầu không mất phí. OCI docs xác nhận allowance A1 tối đa 2 OCPU + 12 GB theo 1500 OCPU-hours/9000 GB-hours tháng, chỉ home region; signup thường yêu cầu điện thoại/thẻ, Oracle nói thẻ không charge trừ khi upgrade; không upgrade/không dùng paid trial. OCI có thể reclaim instance nếu đồng thời dưới ngưỡng CPU/network/memory trong 7 ngày; capacity A1 trong region không bảo đảm.
+- Render Free 512 MB vẫn không đủ; Hugging Face compute Docker cần paid subscription để tạo. Vercel Registry bị loại vì phí storage.
+- Package index metadata có ARM64 CPython 3.12 wheels cho Torch CPU, ONNX Runtime và PyMuPDF. Đây không chứng minh app runtime trên ARM.
+- Thử Buildx ARM64 local dừng trước khi chạy build step (`exec format error`); builder chỉ advertises linux/amd64, chưa có ARM emulation. Đây là thiếu QEMU/binfmt trên Docker Desktop, không phải lỗi app. Không cài binfmt privileged vào Docker Desktop khi chưa hỏi; native build/test cần trên OCI sau khi user account sẵn.
+- Chưa có OCI account/VM; không tạo cloud resource, không nâng plan, chuyển credential, push/deploy. Bước cần user: tự đăng ký/kích hoạt OCI Free account nếu chưa có (không upgrade), kiểm Console báo Always Free và home region; sau đó native build/229 tests/smoke trên đúng quota trước public URL. Cần chốt tên miền/TLS miễn phí cho upload CV trước khi mở public.
+
+
+## Gỡ Vercel & chuẩn bị stack OCI Always Free A1 + Caddy — 2026-12-03
+
+- Theo xác nhận của người dùng: gỡ bỏ hoàn toàn `vercel.json` và `backend/tests/test_vercel_config.py`; khôi phục mặc định upload 5 MiB (`5242880`) trên `frontend/Dockerfile` (giữ `NEXT_PUBLIC_API_URL=/` cho reverse proxy same-origin) và cập nhật CI job `web` + các file `.env*.example`.
+- Tạo stack triển khai công khai miễn phí: `infra/Caddyfile` (tự cấp HTTPS Let's Encrypt cho `{$JOBMATCH_DOMAIN}`, giới hạn body 6 MB, route toàn bộ endpoint FastAPI sang `api:8000` và phần còn lại sang `web:3000`, thêm security headers) + `infra/docker-compose.prod.yml` (chỉ mở cổng 80/443 của Caddy, không mở 8000/3000 ra ngoài, `JOBMATCH_ENV=production`, `mem_limit` 4g/512m/256m).
+- Thêm `backend/tests/test_prod_deploy_config.py` kiểm hợp đồng route Caddyfile, compose production và build args của `frontend/Dockerfile`.
+- Viết lại `docs/DEPLOYMENT.md` thành hướng dẫn triển khai sạch từng bước cho **OCI Always Free A1 + Caddy HTTPS** (dùng `<IP>.sslip.io` hoặc domain riêng), bỏ toàn bộ phần Vercel Services cũ; đồng bộ `README.md`, `frontend/README.md`, `PROJECT_PLAN.md`.
+- Chưa commit/push và chưa tạo tài khoản/VM OCI (cần người dùng tự đăng ký/tạo VM Always Free rồi deploy từ repo).

@@ -66,6 +66,12 @@ jobs:
         run: npx playwright install --with-deps chromium
       - name: Browser regressions
         run: npm run test:e2e
+      - name: Same-origin browser regressions (reverse-proxy production profile)
+        env:
+          NEXT_PUBLIC_API_URL: "/"
+          NEXT_PUBLIC_MAX_DOCUMENT_BYTES: "5242880"
+          PLAYWRIGHT_API_URL: "http://127.0.0.1:3100"
+        run: npm run test:e2e
       - name: Production build
         run: npm run build
 
@@ -85,12 +91,7 @@ jobs:
       - name: Install OCR runtime and test font
         run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-vie tesseract-ocr-eng fonts-dejavu-core
       - name: Download the checkpoint
-        run: |
-          mkdir -p models/phobert-ner
-          BASE=https://github.com/phamthaic4/vietnamese-job-skill-ner/releases/download/v1.0.0
-          curl -fsSL -o models/phobert-ner/model.onnx "$BASE/model.onnx"
-          curl -fsSL -o models/phobert-ner/tokenizer.zip "$BASE/tokenizer.zip"
-          unzip -o models/phobert-ner/tokenizer.zip -d models/phobert-ner
+        run: python backend/app/model_artifacts.py models/phobert-ner
       - name: Pytest
         working-directory: backend
         env:
